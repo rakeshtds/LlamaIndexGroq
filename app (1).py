@@ -38,6 +38,10 @@ DEFAULT_EXCLUDE_PREFIXES = ['DM_']
 # Shown in the UI so users know when scheduled runs fire.
 SCHEDULE_TIMEZONE = "America/Los_Angeles"
 
+class _SkipSide(Exception):
+    """Internal: a sample query that is not needed."""
+
+
 # How many sample rows to fetch/store/show per table for value-changes,
 # missing, and extra records. Smaller = faster runs and smaller stored JSON.
 SAMPLE_ROWS = 5
@@ -97,7 +101,9 @@ def run_tables_parallel(items, work_fn, on_result, on_error,
                     on_result(a['box'].get('result'))
         if on_tick:
             try:
-                on_tick([items[i] for i in active], now)
+                # running items, now, and how long each has been running (seconds)
+                on_tick([items[i] for i in active], now,
+                        [now - active[i]['start'] for i in active])
             except Exception:
                 pass
 
@@ -2176,35 +2182,52 @@ def suggest_composite_keys(session, source_table, target_table, exclude_columns=
             suggestions['error'] = f"No candidate key columns found. Common columns: {len(common)}. Check if tables/views are accessible."
             return suggestions
         
-        tested = 0
+        # Build the list of combinations to test (same order and cap as before),
+        # then check them in a handful of scans: ONE query per table computes
+        # COUNT(DISTINCT ...) for many combinations at once, instead of one full
+        # scan per combination.
+        combos = []
         for size in range(1, min(max_combo + 1, len(test_cols) + 1)):
             for combo in combinations(test_cols, size):
-                combo_list = list(combo)
-                tested += 1
-                
-                # Quick check: source uniqueness first
-                src_unique = is_unique_in(source_table, combo_list)
-                tgt_unique = False
-                
-                if src_unique:
-                    # Only verify target if source is unique
-                    tgt_unique = is_unique_in(target_table, combo_list)
-                
-                suggestions['tested_combinations'].append({
-                    'keys': combo_list,
-                    'unique_source': src_unique,
-                    'unique_target': tgt_unique
-                })
-                
-                # Found a valid key in both tables
-                if src_unique and tgt_unique:
-                    suggestions['best_key'] = combo_list
-                    return suggestions
-            
-            # Limit total tests to avoid long runtime
-            if tested > 30:
+                combos.append(list(combo))
+            if len(combos) > 30:
                 break
-        
+        combos = combos[:31]
+        tested = len(combos)
+
+        def unique_flags(table, combo_list, chunk=40):
+            """Return [True/False] uniqueness for each combo, few queries per table."""
+            flags = []
+            for start in range(0, len(combo_list), chunk):
+                part = combo_list[start:start + chunk]
+                exprs = ", ".join(
+                    "COUNT(DISTINCT " + ", ".join('"' + c.replace('"', '""') + '"' for c in cb) + ")"
+                    for cb in part)
+                try:
+                    row = session.sql(f"SELECT COUNT(*), {exprs} FROM {table}").collect()[0]
+                    total = row[0]
+                    flags += [row[i + 1] == total for i in range(len(part))]
+                except Exception as e:
+                    last_error[0] = str(e)[:150]
+                    # fall back to one combo at a time for this chunk
+                    flags += [is_unique_in(table, cb) for cb in part]
+            return flags
+
+        src_flags = unique_flags(source_table, combos)
+        src_ok = [cb for cb, f in zip(combos, src_flags) if f]
+        tgt_ok = set()
+        if src_ok:
+            for cb, f in zip(src_ok, unique_flags(target_table, src_ok)):
+                if f:
+                    tgt_ok.add(tuple(cb))
+        for cb, f in zip(combos, src_flags):
+            suggestions['tested_combinations'].append({
+                'keys': cb, 'unique_source': f, 'unique_target': tuple(cb) in tgt_ok})
+            if f and tuple(cb) in tgt_ok and not suggestions['best_key']:
+                suggestions['best_key'] = cb
+        if suggestions['best_key']:
+            return suggestions
+
         if not suggestions['best_key']:
             if last_error[0]:
                 suggestions['error'] = f"Uniqueness query failed: {last_error[0]}"
@@ -2823,7 +2846,8 @@ def run_hash_comparison(session, source_table, target_table, exclude_columns=Non
     return results
 
 
-def fetch_sample_differences(session, source_table, target_table, exclude_columns=None, limit=5, key_columns=None):
+def fetch_sample_differences(session, source_table, target_table, exclude_columns=None, limit=5, key_columns=None,
+                             want_missing=True, want_extra=True):
     """
     Fetch sample difference records on-demand (called separately from comparison).
     Uses simple hash comparison to find rows that exist in one table but not the other.
@@ -2922,15 +2946,17 @@ def fetch_sample_differences(session, source_table, target_table, exclude_column
             LIMIT {limit}
         """
         
-        # Fetch samples from source not in target
+        # Fetch samples from source not in target (skipped when nothing is missing)
         try:
-            sample_df = session.sql(source_diff_sql).to_pandas()
-            results['missing_in_target_records'] = sample_df.to_dict('records')
+            sample_df = session.sql(source_diff_sql).to_pandas() if want_missing else None
+            results['missing_in_target_records'] = sample_df.to_dict('records') if sample_df is not None else []
         except Exception as e:
             results['missing_in_target_records'] = []
         
-        # Fetch samples from target not in source
+        # Fetch samples from target not in source (skipped when nothing is extra)
         try:
+            if not want_extra:
+                raise _SkipSide()
             sample_df = session.sql(target_diff_sql).to_pandas()
             results['missing_in_source_records'] = sample_df.to_dict('records')
         except Exception as e:
@@ -5709,14 +5735,11 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
                         keys = manual_k
                         out['key_source'] = 'manual'
                     elif detected_k:
-                        # Validation detected a key - verify uniqueness quickly
-                        try:
-                            ck = analyze_composite_key(session, src, tgt, detected_k)
-                            if ck.get('is_unique_source') and ck.get('is_unique_target'):
-                                keys = detected_k
-                                out['key_source'] = 'detected'
-                        except Exception:
-                            pass
+                        # Validation already found and used this key - reuse it
+                        # (re-checking uniqueness cost 2 full scans per table)
+                        keys = detected_k
+                        out['key_source'] = 'detected'
+
                     
                     # Fall back to auto-discovery if no key yet
                     if not keys:
@@ -5734,11 +5757,18 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
                         out['column_mismatches'] = vm.get('column_mismatches', {})
                         out['vm_error'] = vm.get('error')
                     
-                    # Always get missing/extra samples
-                    sd = fetch_sample_differences(session, src, tgt, limit=SAMPLE_ROWS)
-                    out['missing_in_target'] = sd.get('missing_in_target_records', [])
-                    out['missing_in_source'] = sd.get('missing_in_source_records', [])
-                    out['sd_error'] = sd.get('error')
+                    # Missing/extra samples - only for the side(s) that actually differ
+                    _miss = int(orig_stats.get('missing_in_target', 0) or 0)
+                    _extra = int(orig_stats.get('missing_in_source', 0) or 0)
+                    if _miss or _extra:
+                        sd = fetch_sample_differences(session, src, tgt, limit=SAMPLE_ROWS,
+                                                      want_missing=_miss > 0, want_extra=_extra > 0)
+                        out['missing_in_target'] = sd.get('missing_in_target_records', [])
+                        out['missing_in_source'] = sd.get('missing_in_source_records', [])
+                        out['sd_error'] = sd.get('error')
+                    else:
+                        out['missing_in_target'] = []
+                        out['missing_in_source'] = []
                     
                     # DIAGNOSTIC: detect the "everything missing AND everything extra"
                     # pattern that signals keys aren't aligning across source/target.
@@ -5837,8 +5867,24 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
                 light_list.append(r)
                 return None
 
+            running_txt = st.empty()
+
+            def _rca_running(running, now, secs):
+                if not running:
+                    running_txt.empty()
+                    return
+                parts = []
+                for r, sec in sorted(zip(running, secs), key=lambda x: -x[1]):
+                    name = str(r.get('source_table', '')).split('.')[-1]
+                    rows = max(int(r.get('source_count', 0) or 0), int(r.get('target_count', 0) or 0))
+                    parts.append(f"**{name}** ({int(sec // 60)}m {int(sec % 60):02d}s, {rows:,} rows)")
+                running_txt.info("⏳ Still analyzing: " + " · ".join(parts) +
+                                 "  — large tables take longer; nothing is stuck while the timer moves.")
+
             nonlocal_box = {'completed': 0}
-            run_tables_parallel(deep_list, find_and_analyze, _rca_result, _rca_error)
+            run_tables_parallel(deep_list, find_and_analyze, _rca_result, _rca_error,
+                                on_tick=_rca_running)
+            running_txt.empty()
             completed = nonlocal_box['completed']
 
             # Lightweight records for the remaining non-passing tables (no samples)
@@ -7497,7 +7543,7 @@ def main():
                         'manual_key': pair.get('manual_key', []),
                     }
 
-                def _show_running(running, now):
+                def _show_running(running, now, secs=None):
                     if running:
                         current_table.info("🔄 Running: " + ", ".join(
                             p['source_table'].split('.')[-1] for p in running))
@@ -8191,7 +8237,7 @@ def main():
                                 'manual_key': pair.get('manual_key', []),
                             }
 
-                        def _show_running(running, now):
+                        def _show_running(running, now, secs=None):
                             if running:
                                 running_box.info("🔄 Running: " + ", ".join(
                                     str(p.get('source_table') or p['source']).split('.')[-1] for p in running))
