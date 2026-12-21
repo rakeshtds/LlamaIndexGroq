@@ -2388,6 +2388,9 @@ def save_root_cause_report(session, run_batch_id, analysis_output, batch_name=No
                 
                 col_mm = out.get('column_mismatches', {})
                 col_mm_str = sql_escape(','.join([f"{c}:{v}" for c, v in col_mm.items()]))
+                # ERROR tables: keep the reason (same column the scheduler uses)
+                if str(stats.get('overall_status', '')).upper() == 'ERROR' and out.get('error'):
+                    col_mm_str = sql_escape(str(out.get('error'))[:500])
                 
                 # JSON samples - use json.dumps then escape for SQL
                 def to_json_safe(records, limit=SAMPLE_ROWS):
@@ -5672,6 +5675,7 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
                     tgt = r.get('target_table', '')
                     full_output[f"{src}|{tgt}"] = {
                         'source': src, 'target': tgt,
+                        'error': r.get('error'),
                         'keys': r.get('manual_key') or r.get('detected_keys') or [],
                         'orig_stats': {
                             'source_count': r.get('source_count', 0),
@@ -5902,6 +5906,7 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
                     continue
                 analysis_output[k] = {
                     'source': src, 'target': tgt,
+                    'error': r.get('error'),
                     'keys': r.get('manual_key') or r.get('detected_keys') or [],
                     'orig_stats': {
                         'source_count': r.get('source_count', 0),
@@ -5933,6 +5938,7 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
                         continue
                     full_output[k] = {
                         'source': src, 'target': tgt,
+                        'error': r.get('error'),
                         'keys': r.get('manual_key') or r.get('detected_keys') or [],
                         'orig_stats': {
                             'source_count': r.get('source_count', 0),
@@ -7177,7 +7183,7 @@ def main():
                                         return {
                                             'pair': pair,
                                             'status': 'ERROR',
-                                            'error': str(e)[:50]
+                                            'error': str(e)[:300]
                                         }
                                 
                                 # Run analysis in parallel (5 at a time)
@@ -7466,8 +7472,16 @@ def main():
                 st.markdown("---")
                 st.markdown("### 🚀 Running Comparison...")
                 
-                pairs_list = st.session_state.batch_validated_pairs
-                total_tables = len(pairs_list)
+                all_pairs = st.session_state.batch_validated_pairs
+                # Tables that failed the schema check (not found, no access, broken
+                # view...) are NOT compared - they are recorded as ERROR straight away.
+                skipped_pairs = [p for p in all_pairs if p.get('status') == 'ERROR']
+                pairs_list = [p for p in all_pairs if p.get('status') != 'ERROR']
+                total_tables = len(all_pairs)
+                if skipped_pairs:
+                    st.info(f"⏭️ Skipping {len(skipped_pairs)} table(s) that failed the schema check "
+                            f"(not found / no access / broken view). They are recorded as 🔴 Error "
+                            f"with the reason; the other {len(pairs_list)} will be compared.")
                 run_batch_id = f"BATCH_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
                 
                 # Sync manual keys from widget state onto the pairs
@@ -7607,6 +7621,10 @@ def main():
                             'Error': (error_msg[:50] + '...') if error_msg and len(error_msg) > 50 else (error_msg or '')
                         })
                     results_container.dataframe(pd.DataFrame(live_data), use_container_width=True, hide_index=True)
+
+                for _sp in skipped_pairs:
+                    _on_result(_error_result(
+                        _sp, f"Skipped - failed schema check: {_sp.get('error') or 'table not accessible'}"))
 
                 run_tables_parallel(pairs_list, run_single, _on_result, _error_result,
                                     max_workers=PARALLEL_BATCH_SIZE, on_tick=_show_running)
