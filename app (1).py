@@ -5735,10 +5735,15 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
                         keys = manual_k
                         out['key_source'] = 'manual'
                     elif detected_k:
-                        # Validation already found and used this key - reuse it
-                        # (re-checking uniqueness cost 2 full scans per table)
-                        keys = detected_k
-                        out['key_source'] = 'detected'
+                        # detected_keys are only a guess from PK metadata / column
+                        # names - confirm they are unique on BOTH sides before use
+                        try:
+                            ck = analyze_composite_key(session, src, tgt, detected_k)
+                            if ck.get('is_unique_source') and ck.get('is_unique_target'):
+                                keys = detected_k
+                                out['key_source'] = 'detected'
+                        except Exception:
+                            pass
 
                     
                     # Fall back to auto-discovery if no key yet
@@ -5864,6 +5869,8 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
 
             def _rca_error(r, msg):
                 # analysis failed - keep a lightweight record (summary metrics only)
+                r = dict(r)
+                r['_rca_error'] = msg
                 light_list.append(r)
                 return None
 
@@ -5907,7 +5914,8 @@ def display_bulk_results(batch_id, all_results, batch_name=None):
                     },
                     'value_mismatches': [], 'column_mismatches': {},
                     'missing_in_target': [], 'missing_in_source': [],
-                    'not_deep_analyzed': True
+                    'not_deep_analyzed': True,
+                    'vm_error': r.get('_rca_error')
                 }
 
             status_txt.success("✅ Root cause analysis complete!")
